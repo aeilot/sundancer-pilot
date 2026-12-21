@@ -4,6 +4,8 @@ Pilot asks an installed Codex or Claude Code CLI for a single decision. The CLI 
 
 ## Local decisions
 
+`/design @codex @local @arch GOAL` asks a local CLI for one script, a finite parameter grid and named outputs. It shares the goal and a short capability summary. Sundancer chooses permissions independently of model output. Review the source and limits, let each recipient approve, then confirm the plan to start. Plain goals with no matching grants can also request a fresh design if all CLI candidates are local.
+
 In `sundancer`, type a goal and review the model call. A planner can select approved programs, arguments, repeats and expected output names from the current catalog. The runtime validates the proposal and presents the resulting plan for a second confirmation. Use `/run` for a deterministic script-only flow.
 
 Use `/agents` to pin one local CLI or choose Auto. A selection in the prompt overrides the local preference. For example, `@codex @arch/claude @mission-ffn Compare batch sizes 1 to 10 on both devices` makes the two CLIs eligible for this decision. Only explicitly named remote CLIs are considered. The default analysis order is Claude Code, then Codex, subject to observed availability.
@@ -41,7 +43,7 @@ For the square example, review the generated source. If it accepts integers 1 th
 /run five
 ```
 
-To use another machine, [share a snapshot](../strata/README.md#share-with-another-device) of the reviewed source. The second worker approves its own copy.
+To request review of the same draft on another paired device, enter `/send squares @arch n=1..5 --draft DRAFT_ID`. The recipient chooses its own interpreter and independently approves the source. For inputs that span several files, [share a snapshot](../strata/README.md#share-with-another-device).
 
 ## Hand off to another device
 
@@ -70,7 +72,8 @@ sundancer agent allow --peer "$MAC" --mission compare --agent claude --scope pla
 On the Mac, enter `@arch/claude @mission-compare Compare 1 and 2 MiB on both devices and collect benchmark.json`. Confirm the call, then review the proposed matrix. Escape cancels the proposal without starting jobs. The controller checks the selected grants again. A planning grant cannot run a program, read a result or spend an analysis call.
 
 - Remote planning receives the goal and one mission's program catalog including aliases, platform, allowed parameters and output names. Select only grants whose names and argument choices you can share. Absolute path arguments are rejected. The catalog is limited to 32 KiB. A planner returns indices into this catalog, parameter values, repeats, mode and expected outputs. It cannot specify a command or change the retry budget.
-- Remote analysis receives the question, run and mission identifiers, sample counts, up to 100 aggregate groups, and the previous decision's status when applicable. Arguments and hardware labels can contain sensitive information. Inspect them before sharing. No raw files, previous error text, session IDs, local paths or credentials are forwarded by the handoff mechanism.
+- Remote analysis receives the question, run and mission identifiers, sample counts, up to 100 aggregate groups separated by stage, and the previous decision's status when applicable. Arguments and hardware labels can contain sensitive information. Inspect them before sharing.
+- `/followup @arch/claude QUESTION` also passes the displayed excerpt from the same run, up to 1000 characters each for the previous question and summary. The CLI equivalent is `analyze --follow-up`. The excerpt itself may contain sensitive information. `/analyze` omits it. The handoff does not attach raw files, session IDs, private notes, credentials or previous error messages. `/history` and `/note` operate locally.
 - The worker uses a fixed prompt and response schema for each decision type in a fresh work directory. The controller cannot supply a command, CLI flags, a session to resume, or a working path. Claude Code runs with tools disabled and strict MCP settings. Codex uses read-only mode, ephemeral execution and disables the shell tool for delegated calls. Unsupported CLI options can cause a failed call.
 - The grant is scoped to the caller, its membership revision, mission, CLI and scope. The default scope is `analysis`. A new grant replaces the previous one for the same scope. Existing analysis grants retain their scope after an upgrade. Each launch reservation counts against the limit, including failures and uncertain results. `--calls` limits launches. The provider determines token usage and actual charges.
 - A lost acknowledgment triggers receipt lookup only. If a result is uncertain, use `sundancer agent result --from "$ARCH" --id "$RECEIPT"`. Expired or revoked grants cannot read receipts. `sundancer agent revoke "$GRANT_ID"` blocks future access without terminating a turn already in progress.

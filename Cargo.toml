@@ -2,6 +2,9 @@
 name = "sundancer-pilot"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Codex and Claude Code adapters and usage tracking for Sundancer"
 publish = false
 
 [dependencies]
