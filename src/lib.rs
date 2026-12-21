@@ -2,7 +2,8 @@
 //! a time, and reports sessions, token usage and quota observations.
 //!
 //! Login credentials stay with each CLI. Pilot never probes quota with blank
-//! prompts; observations come only from turns that were needed anyway.
+//! prompts. Optional quota reads do not create a model turn.
+pub mod limits;
 pub mod quota;
 
 use anyhow::{Context as _, Result, bail};
@@ -13,7 +14,11 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time::timeout,
+};
 
 /// One decision request.
 #[derive(Clone, Debug)]
@@ -146,7 +151,7 @@ impl Adapter {
         })
     }
 
-    fn command(&self, turn: &Turn, schema_file: &Path) -> Command {
+    fn command(&self, turn: &Turn, schema_file: &Path, delegated: bool) -> Command {
         let mut cmd = Command::new(&self.bin);
         match self.kind {
             Kind::Claude => {
@@ -179,6 +184,37 @@ impl Adapter {
                 }
             }
         }
+        if delegated {
+            // Only supplied data is needed for Sundancer decisions. Avoid
+            // session reuse, tool integrations and injected API billing.
+            match self.kind {
+                Kind::Claude => {
+                    cmd.args([
+                        "--no-session-persistence",
+                        "--strict-mcp-config",
+                        "--disable-slash-commands",
+                        "--setting-sources",
+                        "",
+                    ]);
+                }
+                Kind::Codex => {
+                    cmd.args([
+                        "--ignore-user-config",
+                        "--ignore-rules",
+                        "--ephemeral",
+                        "--disable",
+                        "shell_tool",
+                        "--disable",
+                        "unified_exec",
+                        "--disable",
+                        "multi_agent",
+                        "-c",
+                        "web_search=\"disabled\"",
+                    ]);
+                }
+            }
+            without_api_keys(&mut cmd);
+        }
         cmd.current_dir(&turn.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -190,22 +226,49 @@ impl Adapter {
     /// Run one turn. A provider refusal is an outcome, not an error; errors
     /// mean the CLI could not be run or its output could not be read.
     pub async fn run(&self, turn: &Turn) -> Result<Outcome> {
+        self.execute(turn, false).await
+    }
+
+    /// One scoped decision using an installed CLI and a private directory.
+    pub async fn run_once(&self, turn: &Turn) -> Result<Outcome> {
+        anyhow::ensure!(
+            turn.resume.is_none(),
+            "a one-shot decision cannot resume a session"
+        );
+        self.execute(turn, true).await
+    }
+
+    async fn execute(&self, turn: &Turn, delegated: bool) -> Result<Outcome> {
+        const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
         let schema_file = turn
             .cwd
             .join(format!(".sundancer-schema-{}.json", std::process::id()));
         std::fs::write(&schema_file, turn.schema.to_string())?;
         let result = async {
             let mut child = self
-                .command(turn, &schema_file)
+                .command(turn, &schema_file, delegated)
                 .spawn()
                 .with_context(|| format!("cannot start {}", self.bin.display()))?;
             let mut stdin = child.stdin.take().expect("stdin");
-            stdin.write_all(turn.prompt.as_bytes()).await?;
-            drop(stdin);
-            let out = timeout(turn.timeout, child.wait_with_output())
-                .await
-                .context("agent timed out")??;
-            let text = String::from_utf8_lossy(&out.stdout);
+            let mut stdout = child.stdout.take().expect("stdout").take(OUTPUT_LIMIT + 1);
+            let mut output = Vec::new();
+            timeout(turn.timeout, async {
+                // A CLI may block before consuming stdin or fill stdout first.
+                tokio::try_join!(
+                    async move { stdin.write_all(turn.prompt.as_bytes()).await },
+                    async {
+                        stdout.read_to_end(&mut output).await?;
+                        if output.len() as u64 > OUTPUT_LIMIT {
+                            return Err(std::io::Error::other("agent output exceeded 4 MiB"));
+                        }
+                        child.wait().await?;
+                        Ok(())
+                    }
+                )
+            })
+            .await
+            .context("agent timed out")??;
+            let text = String::from_utf8_lossy(&output);
             let now = now_ms();
             Ok(match self.kind {
                 Kind::Claude => parse_claude(&self.name, &self.pool, &text, now),
@@ -218,13 +281,60 @@ impl Adapter {
     }
 }
 
+// These overrides affect the child process only. The CLI still owns its
+// saved login and provider-side billing settings.
+fn without_api_keys(cmd: &mut Command) -> &mut Command {
+    for variable in [
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ] {
+        cmd.env_remove(variable);
+    }
+    cmd
+}
+
 fn lines(text: &str) -> impl Iterator<Item = Value> + '_ {
     text.lines()
         .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
 }
 
-fn int(v: &Value, key: &str) -> u64 {
-    v.get(key).and_then(Value::as_u64).unwrap_or(0)
+// Null and incomplete counters are unknown. A numeric zero is genuine data.
+// Codex includes cache reads and writes in input_tokens. Claude reports
+// both separately. Keep the four ledger counters disjoint for both CLIs.
+fn parse_usage(u: &Value, kind: Kind) -> Option<Usage> {
+    let input = u["input_tokens"].as_u64()?;
+    let output = u["output_tokens"].as_u64()?;
+    let optional = |key: &str| u.get(key).map_or(Some(0), Value::as_u64);
+    let usage = match kind {
+        Kind::Claude => Usage {
+            input,
+            output,
+            cached_input: optional("cache_read_input_tokens")?,
+            cache_write: optional("cache_creation_input_tokens")?,
+        },
+        Kind::Codex => {
+            let cached_input = optional("cached_input_tokens")?;
+            let cache_write = optional("cache_write_input_tokens")?;
+            Usage {
+                input: input.checked_sub(cached_input)?.checked_sub(cache_write)?,
+                output,
+                cached_input,
+                cache_write,
+            }
+        }
+    };
+    // Persist only counters that can be represented by the SQLite ledger.
+    let total = usage
+        .input
+        .checked_add(usage.output)?
+        .checked_add(usage.cached_input)?
+        .checked_add(usage.cache_write)?;
+    (total <= i64::MAX as u64).then_some(usage)
 }
 
 /// Claude Code `--output-format stream-json`.
@@ -251,6 +361,7 @@ pub fn parse_claude(agent: &str, pool: &str, text: &str, now: i64) -> Outcome {
                 let used_pct = info
                     .get("utilization")
                     .and_then(Value::as_f64)
+                    .filter(|u| (0.0..=100.0).contains(u))
                     .map(|u| if u <= 1.0 { u * 100.0 } else { u });
                 out.limits.push(Observation {
                     pool: pool.into(),
@@ -264,7 +375,7 @@ pub fn parse_claude(agent: &str, pool: &str, text: &str, now: i64) -> Outcome {
                     resets_ms: info
                         .get("resetsAt")
                         .and_then(Value::as_i64)
-                        .map(|s| s * 1000),
+                        .and_then(|s| s.checked_mul(1000)),
                     source: "claude:rate_limit_event".into(),
                     observed_ms: now,
                 });
@@ -272,14 +383,7 @@ pub fn parse_claude(agent: &str, pool: &str, text: &str, now: i64) -> Outcome {
             Some("result") => {
                 result_seen = true;
                 out.record = e.get("uuid").and_then(Value::as_str).map(str::to_owned);
-                if let Some(u) = e.get("usage") {
-                    out.usage = Some(Usage {
-                        input: int(u, "input_tokens"),
-                        output: int(u, "output_tokens"),
-                        cached_input: int(u, "cache_read_input_tokens"),
-                        cache_write: int(u, "cache_creation_input_tokens"),
-                    });
-                }
+                out.usage = parse_usage(&e["usage"], Kind::Claude);
                 let message = e.get("result").and_then(Value::as_str).unwrap_or("");
                 if e.get("is_error").and_then(Value::as_bool) == Some(false) {
                     out.output = e
@@ -339,22 +443,19 @@ pub fn parse_codex(agent: &str, pool: &str, text: &str, now: i64) -> Outcome {
             }
             Some("turn.completed") => {
                 completed = true;
-                if let Some(u) = e.get("usage") {
-                    out.usage = Some(Usage {
-                        input: int(u, "input_tokens").saturating_sub(int(u, "cached_input_tokens")),
-                        output: int(u, "output_tokens"),
-                        cached_input: int(u, "cached_input_tokens"),
-                        cache_write: 0,
-                    });
-                }
+                // Transient errors can be followed by a successful retry
+                // within the same CLI. Do not spend a second provider call.
+                failure = None;
+                out.usage = parse_usage(&e["usage"], Kind::Codex);
             }
             Some("turn.failed") => {
+                completed = false;
                 failure = e["error"]["message"]
                     .as_str()
                     .map(str::to_owned)
                     .or(failure);
             }
-            Some("error") => {
+            Some("error") if !completed => {
                 failure = failure.or_else(|| e["message"].as_str().map(str::to_owned));
             }
             _ => {}
@@ -486,6 +587,61 @@ mod tests {
         assert_eq!(o.output.unwrap()["findings"][0], "b");
         let u = o.usage.unwrap();
         assert_eq!((u.input, u.cached_input, u.output), (800, 100, 200));
+    }
+
+    #[test]
+    fn cli_cache_writes_are_counted_once() {
+        use serde_json::json;
+        let mut codex = json!({
+            "input_tokens":25, "cached_input_tokens":5, "cache_write_input_tokens":3,
+            "output_tokens":10, "reasoning_output_tokens":1
+        });
+        let claude = json!({
+            "input_tokens":17, "cache_read_input_tokens":5, "cache_creation_input_tokens":3,
+            "output_tokens":10
+        });
+        let usage = parse_usage(&codex, Kind::Codex).unwrap();
+        assert_eq!(Some(usage), parse_usage(&claude, Kind::Claude));
+        assert_eq!((usage.input, usage.cache_write, usage.total()), (17, 3, 35));
+        for invalid in [json!(21), json!(-1), Value::Null] {
+            codex["cache_write_input_tokens"] = invalid;
+            assert!(parse_usage(&codex, Kind::Codex).is_none());
+        }
+    }
+
+    #[test]
+    fn missing_counters_stay_unknown_and_cli_recovery_is_not_a_handoff() {
+        let recovered = format!(
+            "{}\n{}",
+            r#"{"type":"error","message":"Retrying after a rate limit"}"#,
+            fixture("codex-success.jsonl")
+        );
+        let outcome = parse_codex("codex", "codex", &recovered, 1);
+        assert_eq!(outcome.status, Status::Completed);
+        assert!(outcome.limits.is_empty());
+        assert_eq!(outcome.usage.unwrap().total(), 1100);
+        use serde_json::json;
+        for value in [
+            Value::Null,
+            json!({}),
+            json!({"input_tokens":0}),
+            json!({"input_tokens":-1,"output_tokens":1}),
+            json!({"input_tokens":u64::MAX,"output_tokens":1}),
+        ] {
+            assert!(parse_usage(&value, Kind::Claude).is_none());
+            assert!(parse_usage(&value, Kind::Codex).is_none());
+        }
+        assert!(
+            parse_usage(
+                &json!({"input_tokens":2,"cached_input_tokens":3,"output_tokens":0}),
+                Kind::Codex
+            )
+            .is_none()
+        );
+        assert_eq!(
+            parse_usage(&json!({"input_tokens":0,"output_tokens":0}), Kind::Claude),
+            Some(Usage::default())
+        );
     }
 
     #[test]

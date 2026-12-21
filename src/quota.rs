@@ -7,6 +7,9 @@ use serde::Serialize;
 use std::{fs, path::Path, time::Duration};
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS quota_refreshes(
+    pool TEXT PRIMARY KEY, next_ms INTEGER NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS observations(
     pool TEXT NOT NULL,
     window TEXT NOT NULL,
@@ -18,6 +21,20 @@ CREATE TABLE IF NOT EXISTS observations(
     observed_ms INTEGER NOT NULL,
     PRIMARY KEY (pool, window)
 ) STRICT;
+-- An agent may reject a request, report no usage, or lose the connection
+-- after submission. Count attempts separately from provider usage events.
+CREATE TABLE IF NOT EXISTS agent_requests(
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    status TEXT CHECK(status IN ('completed','failed','exhausted')),
+    reported INTEGER CHECK(reported IN (0,1)),
+    CHECK ((status IS NULL) = (reported IS NULL))
+) STRICT;
+CREATE INDEX IF NOT EXISTS pending_requests ON agent_requests(created_ms)
+    WHERE status IS NULL;
 CREATE TABLE IF NOT EXISTS usage_records(
     record TEXT PRIMARY KEY,
     agent TEXT NOT NULL,
@@ -51,6 +68,34 @@ pub enum Availability {
     Exhausted,
 }
 
+#[derive(Debug, Serialize, Default, PartialEq, Eq)]
+pub struct RequestCounts {
+    pub attempts: u64,
+    pub reported: u64,
+    pub unreported: u64,
+    pub unresolved: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PendingRequest {
+    pub id: String,
+    pub agent: String,
+    pub scope: String,
+    pub created_ms: i64,
+    #[serde(skip)]
+    pub pool: String,
+}
+
+fn read_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingRequest> {
+    Ok(PendingRequest {
+        id: row.get(0)?,
+        agent: row.get(1)?,
+        scope: row.get(2)?,
+        created_ms: row.get(3)?,
+        pool: row.get(4)?,
+    })
+}
+
 pub struct Quota {
     db: Connection,
 }
@@ -73,9 +118,38 @@ impl Quota {
         Ok(Self { db })
     }
 
+    pub(crate) fn reserve_refresh(&self, pool: &str, now: i64) -> Result<bool> {
+        Ok(self.db.execute(
+            "INSERT INTO quota_refreshes VALUES(?1,?2)
+            ON CONFLICT(pool) DO UPDATE SET next_ms=excluded.next_ms WHERE next_ms<=?3",
+            params![pool, now + 30_000, now],
+        )? == 1)
+    }
+
+    pub(crate) fn clear_old_refusal(&self, pool: &str, before: i64) -> Result<()> {
+        self.db.execute("DELETE FROM observations WHERE pool=?1 AND source='codex:turn.failed' AND window='usage' AND observed_ms<=?2",params![pool,before])?;
+        Ok(())
+    }
+
+    /// A fresh read on a worker may supersede its own undated rejection.
+    /// Never clear another device's observation or a duration-specific cap.
+    pub fn clear_remote_refusal(&self, pool: &str, device: &str, before: i64) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM observations WHERE pool=?1 AND device=?2
+             AND source IN ('pilot.offer','pilot.result') AND window='usage'
+             AND observed_ms<=?3",
+            params![pool, device, before],
+        )?;
+        Ok(())
+    }
+
     /// Keep the newest observation per pool and window, whichever device
     /// reported it. Devices sharing a subscription therefore never add up.
     pub fn observe(&self, device: &str, o: &Observation) -> Result<bool> {
+        anyhow::ensure!(
+            o.used_pct.is_none_or(|v| (0.0..=100.0).contains(&v)),
+            "invalid usage percentage"
+        );
         let n = self.db.execute(
             "INSERT INTO observations VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(pool, window) DO UPDATE SET
@@ -138,7 +212,7 @@ impl Quota {
             if w.resets_ms.is_some_and(|t| t <= now) {
                 continue;
             }
-            if w.state == Window::Exhausted {
+            if w.state == Window::Exhausted || w.used_pct == Some(100.0) {
                 return Ok(Availability::Exhausted);
             }
             live += 1;
@@ -285,7 +359,85 @@ impl Quota {
         )?)
     }
 
-    /// Model turns recorded under `scope`.
+    /// Separate providers and devices while retaining the same replay keys.
+    pub fn by_agent(&self) -> Result<std::collections::BTreeMap<String, Usage>> {
+        let mut stmt = self.db.prepare(
+            "SELECT agent,SUM(input),SUM(output),SUM(cached_input),SUM(cache_write)
+             FROM usage_records GROUP BY agent ORDER BY agent",
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    Usage {
+                        input: r.get(1)?,
+                        output: r.get(2)?,
+                        cached_input: r.get(3)?,
+                        cache_write: r.get(4)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Reserve locally before attempting a CLI launch or sending pilot.submit.
+    /// An interrupted request remains visible even if it reports no tokens.
+    pub fn begin_request(&self, id: &str, scope: &str, agent: &str, pool: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO agent_requests(id,scope,agent,pool,created_ms) VALUES(?1,?2,?3,?4,?5)",
+            params![id, scope, agent, pool, crate::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_request(&self, id: &str, outcome: &crate::Outcome) -> Result<()> {
+        let state = match outcome.status {
+            crate::Status::Completed => "completed",
+            crate::Status::Failed => "failed",
+            crate::Status::Exhausted => "exhausted",
+        };
+        self.db.execute(
+            "UPDATE agent_requests SET status=?2,reported=?3 WHERE id=?1 AND status IS NULL",
+            params![id, state, outcome.usage.is_some()],
+        )?;
+        Ok(())
+    }
+
+    pub fn requests(&self, scope: Option<&str>) -> Result<RequestCounts> {
+        Ok(self.db.query_row(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE reported=1),
+                COUNT(*) FILTER (WHERE reported=0), COUNT(*) FILTER (WHERE status IS NULL)
+             FROM agent_requests WHERE ?1 IS NULL OR scope=?1",
+            [scope],
+            |r| {
+                Ok(RequestCounts {
+                    attempts: r.get(0)?,
+                    reported: r.get(1)?,
+                    unreported: r.get(2)?,
+                    unresolved: r.get(3)?,
+                })
+            },
+        )?)
+    }
+
+    pub fn request(&self, id: &str) -> Result<Option<PendingRequest>> {
+        Ok(self.db.query_row(
+            "SELECT id,agent,scope,created_ms,pool FROM agent_requests WHERE status IS NULL AND id=?1",
+            [id], read_request,
+        ).optional()?)
+    }
+
+    pub fn unresolved(&self) -> Result<Vec<PendingRequest>> {
+        let mut stmt = self.db.prepare(
+            "SELECT id,agent,scope,created_ms,pool FROM agent_requests WHERE status IS NULL
+             ORDER BY created_ms DESC, id LIMIT 32",
+        )?;
+        Ok(stmt
+            .query_map([], read_request)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Usage records under `scope`.
     pub fn turns(&self, scope: Option<&str>) -> Result<u64> {
         Ok(self.db.query_row(
             "SELECT COUNT(*) FROM usage_records WHERE ?1 IS NULL OR scope=?1",
@@ -316,6 +468,34 @@ mod tests {
             source: "test".into(),
             observed_ms: at,
         }
+    }
+
+    #[test]
+    fn a_remote_refresh_only_retires_an_older_refusal_from_the_same_peer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let q = Quota::open(dir.path())?;
+        let mut refusal = obs("team", "usage", Window::Exhausted, None, None, 200);
+        refusal.source = "pilot.result".into();
+        q.observe("arch", &refusal)?;
+        q.clear_remote_refusal("team", "mac", 300)?;
+        q.clear_remote_refusal("team", "arch", 199)?;
+        assert_eq!(q.availability("team", 300)?, Availability::Exhausted);
+        q.observe(
+            "arch",
+            &obs(
+                "team",
+                "seven_day",
+                Window::Allowed,
+                Some(100.0),
+                Some(1000),
+                250,
+            ),
+        )?;
+        q.clear_remote_refusal("team", "arch", 300)?;
+        assert_eq!(q.windows("team")?.len(), 1);
+        assert_eq!(q.availability("team", 300)?, Availability::Exhausted);
+        assert_eq!(q.availability("team", 1000)?, Availability::Unknown);
+        Ok(())
     }
 
     #[test]

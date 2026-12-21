@@ -1,12 +1,90 @@
-# Pilot · Agent 适配与额度
+# Pilot
 
-Pilot 每次需要推理时调用一次设备上的官方 CLI，汇报会话、Token 用量和额度观测。登录凭据留在各 CLI 中，Pilot 不读取。设计见 [Pilot](../../docs/pilot.md) 与[额度](../../docs/quota.md)。
+Pilot asks an installed Codex or Claude Code CLI for a single decision. The CLI owns its login. Pilot reads structured events, records reported token counts and keeps recent quota observations. Waiting for a job never starts an agent.
 
-- **Claude Code：** `claude -p --output-format stream-json --verbose --tools "" --json-schema <schema>`，提示词从标准输入传入，续接会话用 `--resume`。读取 `rate_limit_event`（状态、窗口类型、重置时间，只有返回了利用率才记百分比）和 `result`（结构化答案、用量、错误）。429、`rejected` 或额度类错误记为耗尽，登录失败等记为普通失败。
-- **Codex：** `codex exec -s read-only --json --skip-git-repo-check --output-schema <file>`，续接用 `codex exec resume <id>`。读取 `thread.started`、最后一条 `agent_message`、`turn.completed` 的用量；`turn.failed` 中的 usage limit 记为耗尽，能解析出「try again at 7:51 PM」时记为下一个对应的本地时间，否则重置时间未知。`codex exec` 不提供额度百分比。
-- **Quota Manager：** `pilot/pilot.db` 按额度池和窗口只保留最新一次观测，多台设备共用一个池时不叠加。窗口的重置时间过后记为未知，不当作已恢复；短窗口重置不会清除周限额。选择 Agent 时排除已耗尽的池，已确认可用的排在未知之前；小任务优先用即将重置且仍有余量的窗口。
-- **Token 记账：** 按原生记录标识去重。累计型来源只计相对上次的增量，重放和历史补录不会重复计数。
+## Local decisions
 
-可执行文件和额度池名可用 `SUNDANCER_CLAUDE_BIN`、`SUNDANCER_CODEX_BIN`、`SUNDANCER_CLAUDE_POOL`、`SUNDANCER_CODEX_POOL` 覆盖。共用同一订阅的设备应使用相同的池名。
+In `sundancer`, type a goal and review the model call. A planner can select approved programs, arguments, repeats and expected output names from the current catalog. The runtime validates the proposal and presents the resulting plan for a second confirmation. Use `/run` for a deterministic script-only flow.
 
-[事件样本](fixtures/README.md)中两份来自真实运行，其余按已知格式构造，尚未与真实的成功输出核对。
+Use `/agents` to pin one local CLI or choose Auto. A selection in the prompt overrides the local preference. For example, `@codex @arch/claude @mission-ffn Compare batch sizes 1 to 10 on both devices` makes the two CLIs eligible for this decision. Only explicitly named remote CLIs are considered. The default analysis order is Claude Code, then Codex, subject to observed availability.
+
+```sh
+sundancer analyze --run trial --question "Which batches completed?" --agent codex
+sundancer quota show
+```
+
+Sundancer launches its one-shot planning, drafting and analysis processes with tools restricted. It removes common OpenAI and Anthropic API key overrides and cloud backend switches from the child environment. The CLI still owns its saved login and billing configuration. Check the active account before approving a call.
+
+The CLI command itself authorizes an inference attempt. Actual cost depends on the selected CLI, account and provider settings. Local analysis can include verified result files when `--results` names the recorded run directory. It uses grouped measurements when available. The inline file allowance is 128 KiB total. Questions are limited to 4096 bytes. No analysis response can submit, cancel or restart an experiment.
+
+## Draft a script
+
+Ask for a script from the terminal with `/draft sh @codex GOAL` or `/draft python @claude GOAL`. This uses a local, one-shot CLI with the same restricted options as delegated decisions. You can choose one CLI to cap the number of launches at one. Auto can try the other local CLI after a failed decision.
+
+```sh
+sundancer draft --language sh --agent codex \
+  --goal "Read one positive integer n and write its square to value.txt"
+```
+
+The response includes a local draft ID, a path, the selected agent, parameter names and output names. Sundancer accepts only the four model fields `source`, `summary`, `parameters` and `outputs`. It stores a non-executable file inside the private `drafts` directory. A schema check cannot establish that a script is safe or correct. Read and test the file before granting a remote device access.
+
+Use `sundancer drafts` or `/drafts` to locate recent files. Use `/drafts ID` to reopen the original preview after leaving the terminal. It checks the saved file against the decision record and asks you to inspect the current file on disk if it has changed.
+
+Use `--draft ID --interpreter /bin/sh` or `--draft ID --interpreter /absolute/path/to/python3` in place of `--script PATH` when approving a reviewed local file. The grant pins the bytes at approval time. Changes require a new grant. See the [terminal example](../../README.md#draft-a-script-once). Drafting starts no job and never shares a file with another worker.
+
+## Hand off to another device
+
+On the workstation, explicitly allow one analysis call from the Mac for the `ffn` mission. Use the Mac's complete EndpointId. The worker must be running with access to its own logged-in CLI.
+
+```sh
+sundancer agent allow --peer "$MAC" --mission ffn --agent claude --calls 1 --ttl 3600
+sundancer agent list
+```
+
+On the Mac, enter `/analyze @codex @arch/claude Which batch is fastest?` after assigning the nickname `arch`. The equivalent CLI call is below.
+
+```sh
+sundancer analyze --run trial --results "$SUNDANCER_HOME/results/trial" \
+  --agent codex --agent "claude@$ARCH" --question "Which batch is fastest?"
+```
+
+To let the same workstation propose a plan, issue a separate grant on that workstation.
+
+```sh
+sundancer agent allow --peer "$MAC" --mission ffn --agent claude --scope plan --calls 1 --ttl 3600
+```
+
+On the Mac, enter `@arch/claude @mission-ffn Compare batches 1 and 2 on both devices and collect benchmark.json`. Confirm the call, then review the proposed matrix. Escape cancels the proposal without starting jobs. The controller checks the selected grants again. A planning grant cannot run a program, read a result or spend an analysis call.
+
+- Remote planning receives the goal and one mission's program catalog including aliases, platform, allowed parameters and output names. Select only grants whose names and argument choices you can share. Absolute path arguments are rejected. The catalog is limited to 32 KiB. A planner returns indices into this catalog, parameter values, repeats, mode and expected outputs. It cannot specify a command or change the retry budget.
+- Remote analysis receives the question, run and mission identifiers, sample counts, up to 100 aggregate groups, and the previous decision's status when applicable. Arguments and hardware labels can contain sensitive information. Inspect them before sharing. No raw files, previous error text, session IDs, local paths or credentials are forwarded by the handoff mechanism.
+- The worker uses a fixed prompt and response schema for each decision type in a fresh work directory. The controller cannot supply a command, CLI flags, a session to resume, or a working path. Claude Code runs with tools disabled and strict MCP settings. Codex uses read-only mode, ephemeral execution and disables the shell tool for delegated calls. Unsupported CLI options can cause a failed call.
+- The grant is scoped to the caller, its membership revision, mission, CLI and scope. The default scope is `analysis`. A new grant replaces the previous one for the same scope. Existing analysis grants retain their scope after an upgrade. Each launch reservation counts against the limit, including failures and uncertain results. `--calls` limits launches. The provider determines token usage and actual charges.
+- A lost acknowledgment triggers receipt lookup only. If a result is uncertain, use `sundancer agent result --from "$ARCH" --id "$RECEIPT"`. Expired or revoked grants cannot read receipts. `sundancer agent revoke "$GRANT_ID"` blocks future access without terminating a turn already in progress.
+
+## Quota and accounting
+
+| Command | Effect |
+| --- | --- |
+| `sundancer quota show` | Read cached pools, resets, request counts, unresolved receipts and per-agent usage |
+| `sundancer quota refresh` | Run a short-lived Codex app-server and request `account/rateLimits/read` over stdio |
+| `sundancer quota claude-status` | Accept a Claude status-line JSON object on stdin and extract only the supported `rate_limits` fields |
+| `sundancer quota record --help` | Inspect the explicit import interface for known observations |
+
+The refresh path has a 30-second per-pool lease. It sends no inference prompt. Claude status-line ingestion is optional and does not edit CLI settings. The CLI's `rate_limit_event` can also supply window observations during normal use. Missing percentages stay unknown. A reset invalidates the old window and does not establish a new balance.
+
+Pilot excludes exhausted pools, prefers known availability over unknown availability and uses the next relevant reset to rank small decisions. A short reset never clears an exhausted weekly window. Ties preserve the caller's order. A failed or quota-limited CLI can hand off to the next eligible candidate. Once submitted, an uncertain remote call stops the chain.
+
+Set `SUNDANCER_CODEX_BIN` or `SUNDANCER_CLAUDE_BIN` to override executable paths. Use the same explicit non-default `SUNDANCER_CODEX_POOL` or `SUNDANCER_CLAUDE_POOL` on both devices when they share a subscription for that CLI. The worker and controller must inherit the setting. Otherwise, a remote agent has its own pool. Each pool keeps the newest observation for each window. Percentages are never added across devices.
+
+The request counter is separate from token usage. Pilot writes a request record before a local launch attempt or remote submission. A rejected CLI can report no usage. An interrupted request can remain unresolved. Neither case proves that the request was free. `quota show` reports `requests.attempts`, `reported`, `unreported` and `unresolved`. The top-level `unresolved` list shows the 32 most recent pending records. The controller and delegate each record their side of the same request. Do not add their totals together. Earlier installations retain their original usage records. Request counts start when this feature is installed.
+
+Check an interrupted remote request with `sundancer agent result --from "$ARCH" --id "$RECEIPT"`. Reading the original receipt settles missing usage at most once and never replays a decision. `turns` counts deduplicated usage records.
+
+Token use comes from CLI events, independently of subscription percentages. The four counters separate ordinary input, cached reads, cache writes and output. Pilot subtracts both cache categories from Codex input and uses the separate fields from Claude Code. Reasoning tokens are already included in output. See the [Codex event fields](https://github.com/openai/codex/blob/main/codex-rs/exec/src/exec_events.rs) and [input breakdown](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/sse/responses.rs). The ledger deduplicates records and accounts for deltas from cumulative counters. Missing, null or incomplete usage counters stay unknown. A successful final Codex turn takes precedence over a transient retry event. Use the provider's billing records to check actual charges. Historical transcript scanning is disabled and no credentials are imported.
+
+## Check the installed CLIs without a subscription
+
+On macOS with `sandbox-exec` and both CLIs on PATH, build Sundancer and run `python3 dev/m6/cli.py` from the repository root. The test gives each CLI an empty home and restricts connections to a local server. The fixed replies exercise structured drafts, cache accounting and a handoff after an HTTP 429. The next request skips the exhausted CLI. Drafts stay unapproved. A separate test pairs two temporary workers over loopback QUIC. A Codex plan starts four samples of a known script after confirmation. Claude Code on the second worker handles analysis without receiving the original files. Both analyses leave the attempt count at four. The replies and token counts are synthetic.
+
+See the [fixtures](fixtures/README.md), [handoff tests](../cli/tests/agent.rs), [local analysis tests](../cli/tests/pilot.rs), [Codex App Server reference](https://learn.chatgpt.com/docs/app-server) and [Claude status-line documentation](https://code.claude.com/docs/en/statusline).
