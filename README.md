@@ -30,31 +30,44 @@ The response includes a local draft ID, a path, the selected agent, parameter na
 
 Use `sundancer drafts` or `/drafts` to locate recent files. Use `/drafts ID` to reopen the original preview after leaving the terminal. It checks the saved file against the decision record and asks you to inspect the current file on disk if it has changed.
 
-Use `--draft ID --interpreter /bin/sh` or `--draft ID --interpreter /absolute/path/to/python3` in place of `--script PATH` when approving a reviewed local file. The grant pins the bytes at approval time. Changes require a new grant. See the [terminal example](../../README.md#draft-a-script-once). Drafting starts no job and never shares a file with another worker.
+Use `--draft ID --interpreter /bin/sh` or `--draft ID --interpreter /absolute/path/to/python3` in place of `--script PATH` when approving a reviewed local file. The grant pins the bytes at approval time. Changes require a new grant. Drafting starts no job and never shares a file with another worker.
+
+For the square example, review the generated source. If it accepts integers 1 through 5 and writes `value.txt`, start the worker with `/node` if needed. Replace `DRAFT_ID` with the `d-…` identifier. The following grant allows five inputs and one replay.
+
+```text
+/grant squares @local --draft DRAFT_ID --interpreter /bin/sh --arg 1..5 --output value.txt --max-runs 10 --timeout 30
+/run squares n=1..5 @local --expect value.txt
+/save five
+/run five
+```
+
+To use another machine, [share a snapshot](../strata/README.md#share-with-another-device) of the reviewed source. The second worker approves its own copy.
 
 ## Hand off to another device
 
-On the workstation, explicitly allow one analysis call from the Mac for the `ffn` mission. Use the Mac's complete EndpointId. The worker must be running with access to its own logged-in CLI.
+This continues the [CPU walkthrough](../../docs/quick-start.md). The mission is `compare` and the run is `first`. For the [GPU walkthrough](../runtime/README.md#two-machine-setup), use `ffn` and `trial` instead. Run `sundancer node id` on each device to get its complete ID. Set `MAC` on the workstation to the Mac's ID, and `ARCH` on the Mac to the workstation's ID.
+
+On the workstation, allow the Mac one Claude Code analysis call within the next hour. The worker needs access to its own logged-in CLI.
 
 ```sh
-sundancer agent allow --peer "$MAC" --mission ffn --agent claude --calls 1 --ttl 3600
+sundancer agent allow --peer "$MAC" --mission compare --agent claude --calls 1 --ttl 3600
 sundancer agent list
 ```
 
-On the Mac, enter `/analyze @codex @arch/claude Which batch is fastest?` after assigning the nickname `arch`. The equivalent CLI call is below.
+On the Mac, reopen the run with `/watch first` and enter `/analyze @codex @arch/claude Which input had the largest gap?`. The equivalent shell command is below.
 
 ```sh
-sundancer analyze --run trial --results "$SUNDANCER_HOME/results/trial" \
-  --agent codex --agent "claude@$ARCH" --question "Which batch is fastest?"
+sundancer analyze --run first --results "${SUNDANCER_HOME:-$HOME/.sundancer}/results/first" \
+  --agent codex --agent "claude@$ARCH" --question "Which input had the largest gap?"
 ```
 
 To let the same workstation propose a plan, issue a separate grant on that workstation.
 
 ```sh
-sundancer agent allow --peer "$MAC" --mission ffn --agent claude --scope plan --calls 1 --ttl 3600
+sundancer agent allow --peer "$MAC" --mission compare --agent claude --scope plan --calls 1 --ttl 3600
 ```
 
-On the Mac, enter `@arch/claude @mission-ffn Compare batches 1 and 2 on both devices and collect benchmark.json`. Confirm the call, then review the proposed matrix. Escape cancels the proposal without starting jobs. The controller checks the selected grants again. A planning grant cannot run a program, read a result or spend an analysis call.
+On the Mac, enter `@arch/claude @mission-compare Compare 1 and 2 MiB on both devices and collect benchmark.json`. Confirm the call, then review the proposed matrix. Escape cancels the proposal without starting jobs. The controller checks the selected grants again. A planning grant cannot run a program, read a result or spend an analysis call.
 
 - Remote planning receives the goal and one mission's program catalog including aliases, platform, allowed parameters and output names. Select only grants whose names and argument choices you can share. Absolute path arguments are rejected. The catalog is limited to 32 KiB. A planner returns indices into this catalog, parameter values, repeats, mode and expected outputs. It cannot specify a command or change the retry budget.
 - Remote analysis receives the question, run and mission identifiers, sample counts, up to 100 aggregate groups, and the previous decision's status when applicable. Arguments and hardware labels can contain sensitive information. Inspect them before sharing. No raw files, previous error text, session IDs, local paths or credentials are forwarded by the handoff mechanism.
