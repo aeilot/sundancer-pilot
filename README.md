@@ -1,5 +1,7 @@
 # Pilot
 
+If you already have an agent session and want it to call Sundancer, use the [MCP server](../../docs/mcp.md). Pilot covers the other direction, when Sundancer asks a selected CLI for a decision.
+
 Pilot asks an installed Codex or Claude Code CLI for a single decision. The CLI owns its login. Pilot reads structured events, records reported token counts and keeps recent quota observations. Waiting for a job never starts an agent.
 
 ## Local decisions
