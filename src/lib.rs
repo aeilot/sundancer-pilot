@@ -281,9 +281,9 @@ impl Adapter {
     }
 }
 
-// These overrides affect the child process only. The CLI still owns its
-// saved login and provider-side billing settings.
-fn without_api_keys(cmd: &mut Command) -> &mut Command {
+/// Apply the same child-only environment policy to status checks, setup and
+/// delegated requests. The CLI owns its saved login and billing settings.
+pub fn without_api_keys(cmd: &mut Command) -> &mut Command {
     for variable in [
         "OPENAI_API_KEY",
         "CODEX_API_KEY",
