@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000002","model":"claude-sonnet-5-5","claude_code_version":"2.1.337"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798000000,"rateLimitType":"five_hour","utilization":0.42},"session_id":"00000000-0000-4000-8000-000000000002"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1798400000,"rateLimitType":"seven_day"},"session_id":"00000000-0000-4000-8000-000000000002"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]},"session_id":"00000000-0000-4000-8000-000000000002"}
+{"type":"result","subtype":"success","is_error":false,"result":"{\"summary\":\"ok\"}","structured_output":{"summary":"ok","findings":["a"],"next_steps":[]},"session_id":"00000000-0000-4000-8000-000000000002","uuid":"00000000-0000-4000-8000-0000000000f2","num_turns":1,"usage":{"input_tokens":1200,"output_tokens":300,"cache_creation_input_tokens":0,"cache_read_input_tokens":800}}
