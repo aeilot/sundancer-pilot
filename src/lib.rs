@@ -3,7 +3,9 @@
 //!
 //! Login credentials stay with each CLI. Pilot never probes quota with blank
 //! prompts. Optional quota reads do not create a model turn.
+pub mod effort;
 mod events;
+pub use effort::Effort;
 pub mod limits;
 pub mod model;
 pub mod progress;
@@ -271,19 +273,34 @@ impl Adapter {
     /// Run one turn. A provider refusal is an outcome, not an error; errors
     /// mean the CLI could not be run or its output could not be read.
     pub async fn run(&self, turn: &Turn) -> Result<Outcome> {
-        self.execute(turn, false).await
+        self.execute(turn, false, None).await
     }
 
     /// One scoped decision using an installed CLI and a private directory.
     pub async fn run_once(&self, turn: &Turn) -> Result<Outcome> {
+        self.run_once_with_effort(turn, None).await
+    }
+
+    /// Run a scoped decision with an optional, provider-specific effort override.
+    /// Passing None leaves effort selection to the CLI.
+    pub async fn run_once_with_effort(
+        &self,
+        turn: &Turn,
+        effort: Option<Effort>,
+    ) -> Result<Outcome> {
         anyhow::ensure!(
             turn.resume.is_none(),
             "a one-shot decision cannot resume a session"
         );
-        self.execute(turn, true).await
+        self.execute(turn, true, effort).await
     }
 
-    async fn execute(&self, turn: &Turn, delegated: bool) -> Result<Outcome> {
+    async fn execute(
+        &self,
+        turn: &Turn,
+        delegated: bool,
+        effort: Option<Effort>,
+    ) -> Result<Outcome> {
         const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
         if let Some(model) = &self.model {
             model::validate(&self.name, model)?;
@@ -317,6 +334,17 @@ impl Adapter {
         async {
             let mut preview = progress::Stream::current(&self.name, self.kind, turn);
             let mut cmd = self.command(turn, config.path(), delegated);
+            if let Some(level) = effort {
+                level.apply(self, &mut cmd)?;
+            }
+            if self.kind == Kind::Codex && delegated && progress::observing_summaries() {
+                cmd.args([
+                    "-c",
+                    r#"model_reasoning_summary="auto""#,
+                    "-c",
+                    "show_raw_agent_reasoning=false",
+                ]);
+            }
             // Headless Gemini requires session trust. Grant it only to a new
             // empty directory owned by this invocation. Workspace reads still
             // pass through Sundancer's bounded, host-side read protocol.

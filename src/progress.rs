@@ -1,5 +1,6 @@
 //! Optional, lossy display of a decision in progress. This stream never
 //! supplies a result. Only the normal parser and caller can accept a turn.
+mod summary;
 use crate::{Kind, Turn};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
@@ -8,6 +9,8 @@ use std::{
     future::Future,
     time::{Duration, Instant},
 };
+pub(crate) use summary::observing_summaries;
+pub use summary::{Reasoning, observe_with_summaries};
 use tokio::sync::watch;
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -52,6 +55,7 @@ impl Stream {
         field: Option<&'static str>,
         tx: watch::Sender<Progress>,
     ) -> Self {
+        summary::reset();
         tx.send_replace(Progress {
             agent: agent.into(),
             ..Progress::default()
@@ -78,6 +82,7 @@ impl Stream {
         if !self.tx.borrow().receiving {
             self.tx.send_modify(|p| p.receiving = true);
         }
+        summary::observe_event(self.kind, &msg);
         let Some(field) = self.field else { return };
         match (self.kind, msg["type"].as_str()) {
             (Kind::Codex, Some("item.updated" | "item.completed"))

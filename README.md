@@ -44,6 +44,12 @@ Choose an `Adapter` with `Adapter::named`. Construct a `Turn` with the prompt, e
 
 The selected CLI owns its login, account and billing settings. A live turn can send data to a provider and incur charges. Review the prompt and working directory, validate the returned data and authorize any resulting actions separately. Use sanitized fixtures in issues and tests.
 
+### Effort and public progress
+
+With Codex or Claude Code, use `adapter.run_once_with_effort(&turn, Some(Effort::High)).await` to request a level for one decision. `Effort::parse` accepts only known levels for the adapter. Availability depends on its model and account. Pass `None` or use `run_once` to leave the provider default in effect. The setting changes neither the account pool nor the permission scope.
+
+For a live display, pass two Tokio watch senders and the decision future to `progress::observe_with_summaries`. The first sender carries ordinary `Progress`. The other carries `Reasoning::Idle`, `Thinking` or `Summary(String)`. Only explicitly labelled Codex public summary fields and deltas can populate a summary. Older CLI versions may provide phase changes alone. Claude thinking events indicate activity without forwarding their text. Render these strings as untrusted, provisional text, discard them at completion, and use the final validated outcome for any decision.
+
 ## Development
 
 ```sh
