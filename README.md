@@ -2,15 +2,15 @@
 
 If you already have an agent session and want it to call Sundancer, use the [MCP server](../../docs/mcp.md). Pilot covers the other direction, when Sundancer asks a selected CLI for a decision.
 
-Pilot asks an installed Codex or Claude Code CLI for a single decision. The CLI owns its login. Pilot reads structured events, records reported token counts and keeps recent quota observations. Waiting for a job never starts an agent.
+Pilot asks an installed Codex, Claude Code, Gemini CLI or OpenCode client for a decision. Use [backend and model selection](../../docs/pilot.md) to check local and delegated roles. The CLI owns its login. Pilot reads structured events, records reported token counts and keeps recent quota observations. Waiting for a job never starts an agent.
 
 ## Local decisions
 
-`/design @codex @local @arch GOAL` asks a local CLI for one script, a finite parameter grid and named outputs. It shares the goal and a short capability summary. Sundancer chooses permissions independently of model output. Review the source and limits, let each recipient approve, then confirm the plan to start. Plain goals with no matching grants can also request a fresh design if all CLI candidates are local.
+`/design @codex @local @arch GOAL` asks a local CLI for one script, a finite parameter grid and named outputs. It shares the goal and a short capability summary. Sundancer chooses permissions independently of model output. Review the source and limits, let each recipient approve, then confirm the plan to start. For tasks on two devices, review the partitions and recipients. Use `@all` only when all paired devices and the local worker should be considered.
 
-In `sundancer`, type a goal and review the model call. A planner can select approved programs, arguments, repeats and expected output names from the current catalog. The runtime validates the proposal and presents the resulting plan for a second confirmation. Use `/run` for a deterministic script-only flow.
+In `sundancer`, discuss a goal in Chat and use **Shift+Tab** to select Plan when ready. Review the model call. A planner can select approved programs, arguments, repeats and expected output names from the current catalog. The runtime validates the proposal and presents the resulting plan for a second confirmation. Use `/run` for a deterministic script-only flow.
 
-Use `/agents` to pin one local CLI or choose Auto. A selection in the prompt overrides the local preference. For example, `@codex @arch/claude @mission-ffn Compare batch sizes 1 to 10 on both devices` makes the two CLIs eligible for this decision. Only explicitly named remote CLIs are considered. The default analysis order is Claude Code, then Codex, subject to observed availability.
+Use `/agents` to pin one local CLI or choose Auto. Use `/model` for a saved model and `@` for a one-turn override. **Right** opens the model list. Gemini CLI and OpenCode require explicit local selection. A selection in the prompt overrides the local preference. For example, `@codex @arch/claude @mission-ffn Compare batch sizes 1 to 10 on both devices` makes the two CLIs eligible for this decision. Only explicitly named remote CLIs are considered. The default analysis order is Claude Code, then Codex, subject to observed availability.
 
 ```sh
 sundancer analyze --run trial --question "Which batches completed?" --agent codex
