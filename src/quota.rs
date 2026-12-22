@@ -391,14 +391,29 @@ impl Quota {
     }
 
     pub fn finish_request(&self, id: &str, outcome: &crate::Outcome) -> Result<()> {
-        let state = match outcome.status {
+        self.settle_request(id, outcome.status, outcome.usage.is_some())
+    }
+
+    /// A worker explicitly declined a request before launching the model.
+    /// Transport errors and unknown receipts must remain unresolved.
+    pub fn refuse_request(&self, id: &str, exhausted: bool) -> Result<()> {
+        let status = if exhausted {
+            crate::Status::Exhausted
+        } else {
+            crate::Status::Failed
+        };
+        self.settle_request(id, status, false)
+    }
+
+    fn settle_request(&self, id: &str, status: crate::Status, reported: bool) -> Result<()> {
+        let state = match status {
             crate::Status::Completed => "completed",
             crate::Status::Failed => "failed",
             crate::Status::Exhausted => "exhausted",
         };
         self.db.execute(
             "UPDATE agent_requests SET status=?2,reported=?3 WHERE id=?1 AND status IS NULL",
-            params![id, state, outcome.usage.is_some()],
+            params![id, state, reported],
         )?;
         Ok(())
     }
@@ -468,6 +483,25 @@ mod tests {
             source: "test".into(),
             observed_ms: at,
         }
+    }
+
+    #[test]
+    fn confirmed_refusals_settle_exactly_once_and_lost_receipts_stay_pending() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let q = Quota::open(dir.path())?;
+        for id in ["refused", "depleted", "missing"] {
+            q.begin_request(id, "test", "claude@worker", "worker")?;
+        }
+        q.refuse_request("refused", false)?;
+        q.refuse_request("depleted", true)?;
+        q.refuse_request("depleted", true)?;
+        let counts = q.requests(Some("test"))?;
+        assert_eq!(counts.attempts, 3);
+        assert_eq!(counts.unreported, 2);
+        assert_eq!(counts.unresolved, 1);
+        assert_eq!(q.unresolved()?[0].id, "missing");
+        assert_eq!(q.turns(None)?, 0);
+        Ok(())
     }
 
     #[test]

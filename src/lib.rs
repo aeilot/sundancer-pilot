@@ -4,6 +4,7 @@
 //! Login credentials stay with each CLI. Pilot never probes quota with blank
 //! prompts. Optional quota reads do not create a model turn.
 pub mod limits;
+pub mod progress;
 pub mod quota;
 
 use anyhow::{Context as _, Result, bail};
@@ -114,7 +115,7 @@ fn quota_text(text: &str) -> bool {
 }
 
 /// Which CLI and which shared quota pool an agent uses.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Claude,
     Codex,
@@ -245,8 +246,15 @@ impl Adapter {
             .join(format!(".sundancer-schema-{}.json", std::process::id()));
         std::fs::write(&schema_file, turn.schema.to_string())?;
         let result = async {
-            let mut child = self
-                .command(turn, &schema_file, delegated)
+            let mut preview = progress::Stream::current(&self.name, self.kind, turn);
+            let mut cmd = self.command(turn, &schema_file, delegated);
+            if preview
+                .as_ref()
+                .is_some_and(progress::Stream::partial_messages)
+            {
+                cmd.arg("--include-partial-messages");
+            }
+            let mut child = cmd
                 .spawn()
                 .with_context(|| format!("cannot start {}", self.bin.display()))?;
             let mut stdin = child.stdin.take().expect("stdin");
@@ -257,9 +265,29 @@ impl Adapter {
                 tokio::try_join!(
                     async move { stdin.write_all(turn.prompt.as_bytes()).await },
                     async {
-                        stdout.read_to_end(&mut output).await?;
-                        if output.len() as u64 > OUTPUT_LIMIT {
-                            return Err(std::io::Error::other("agent output exceeded 4 MiB"));
+                        let mut start = 0;
+                        loop {
+                            let offset = output.len();
+                            let n = stdout.read_buf(&mut output).await?;
+                            if output.len() as u64 > OUTPUT_LIMIT {
+                                return Err(std::io::Error::other("agent output exceeded 4 MiB"));
+                            }
+                            if let Some(feed) = &mut preview {
+                                for (i, b) in output[offset..].iter().enumerate() {
+                                    if *b == b'\n' {
+                                        feed.line(&output[start..offset + i]);
+                                        start = offset + i + 1;
+                                    }
+                                }
+                            }
+                            if n == 0 {
+                                if let Some(feed) = &mut preview
+                                    && start < output.len()
+                                {
+                                    feed.line(&output[start..]);
+                                }
+                                break;
+                            }
                         }
                         child.wait().await?;
                         Ok(())
