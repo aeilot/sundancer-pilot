@@ -87,6 +87,19 @@ impl Stream {
                     self.show(field, text);
                 }
             }
+            (Kind::Gemini, Some("message")) if msg["role"] == "assistant" => {
+                if let Some(text) = msg["content"].as_str()
+                    && self.partial.len() + text.len() <= 65536
+                {
+                    self.partial.push_str(text);
+                    self.show(field, &self.partial);
+                }
+            }
+            (Kind::OpenCode, Some("text")) => {
+                if let Some(text) = msg["part"]["text"].as_str() {
+                    self.show(field, text);
+                }
+            }
             (Kind::Claude, Some("stream_event")) => {
                 let e = &msg["event"];
                 if e["type"] == "message_start" {

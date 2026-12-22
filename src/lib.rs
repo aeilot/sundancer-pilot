@@ -1,10 +1,13 @@
-//! Pilot: drives the official Claude Code and Codex CLIs for one decision at
+//! Pilot: drives local agent CLIs for one decision at
 //! a time, and reports sessions, token usage and quota observations.
 //!
 //! Login credentials stay with each CLI. Pilot never probes quota with blank
 //! prompts. Optional quota reads do not create a model turn.
+mod events;
 pub mod limits;
+pub mod model;
 pub mod progress;
+pub use model::{DELEGATES, LOCAL_AGENTS};
 pub mod quota;
 
 use anyhow::{Context as _, Result, bail};
@@ -20,6 +23,8 @@ use tokio::{
     process::Command,
     time::timeout,
 };
+
+const ROLE: &str = include_str!("role.txt");
 
 /// One decision request.
 #[derive(Clone, Debug)]
@@ -119,25 +124,31 @@ fn quota_text(text: &str) -> bool {
 pub enum Kind {
     Claude,
     Codex,
+    Gemini,
+    OpenCode,
 }
 
 #[derive(Clone, Debug)]
 pub struct Adapter {
     pub name: String,
     pub kind: Kind,
+    /// None keeps the CLI’s configured model.
+    pub model: Option<String>,
     pub bin: PathBuf,
     /// Accounts known to share a subscription use the same pool name.
     pub pool: String,
 }
 
 impl Adapter {
-    /// `claude` or `codex`. The executable and pool can be overridden with
+    /// The executable and pool can be overridden with
     /// `SUNDANCER_<NAME>_BIN` and `SUNDANCER_<NAME>_POOL`.
     pub fn named(name: &str) -> Result<Self> {
         let kind = match name {
             "claude" => Kind::Claude,
             "codex" => Kind::Codex,
-            _ => bail!("unknown agent {name:?}; use claude or codex"),
+            "gemini" => Kind::Gemini,
+            "opencode" => Kind::OpenCode,
+            _ => bail!("unknown agent {name:?}. Use codex, claude, gemini or opencode"),
         };
         let upper = name.to_ascii_uppercase();
         let bin = std::env::var_os(format!("SUNDANCER_{upper}_BIN"))
@@ -147,6 +158,7 @@ impl Adapter {
         Ok(Self {
             name: name.into(),
             kind,
+            model: None,
             bin,
             pool,
         })
@@ -180,16 +192,43 @@ impl Adapter {
                 }
                 cmd.args(["--json", "--skip-git-repo-check", "--output-schema"])
                     .arg(schema_file);
-                if turn.resume.is_some() {
-                    cmd.arg("-");
-                }
             }
+            Kind::Gemini => {
+                cmd.args([
+                    "--output-format",
+                    "stream-json",
+                    "--prompt",
+                    "Return only the requested JSON object.",
+                    "--extensions",
+                    "none",
+                    "--allowed-mcp-server-names",
+                    "sundancer-none",
+                    "--admin-policy",
+                ])
+                .arg(schema_file);
+            }
+            Kind::OpenCode => {
+                cmd.args(["run", "--pure", "--format", "json", "--title", "Sundancer"])
+                    .env("OPENCODE_CONFIG_CONTENT", r#"{"permission":{"*":"deny"},"share":"disabled","autoupdate":false,"compaction":{"auto":false}}"#)
+                    .env("OPENCODE_PERMISSION", r#"{"*":"deny"}"#)
+                    .env("OPENCODE_DISABLE_CLAUDE_CODE", "true")
+                    .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+                    .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+                    .env("OPENCODE_DISABLE_AUTO_SHARE", "true");
+            }
+        }
+        if let Some(model) = &self.model {
+            cmd.arg("--model").arg(model);
+        }
+        if self.kind == Kind::Codex && turn.resume.is_some() {
+            cmd.arg("-");
         }
         if delegated {
             // Only supplied data is needed for Sundancer decisions. Avoid
             // session reuse, tool integrations and injected API billing.
             match self.kind {
                 Kind::Claude => {
+                    cmd.arg("--append-system-prompt").arg(ROLE);
                     cmd.args([
                         "--no-session-persistence",
                         "--strict-mcp-config",
@@ -199,6 +238,10 @@ impl Adapter {
                     ]);
                 }
                 Kind::Codex => {
+                    cmd.arg("-c").arg(format!(
+                        "developer_instructions={}",
+                        serde_json::json!(ROLE)
+                    ));
                     cmd.args([
                         "--ignore-user-config",
                         "--ignore-rules",
@@ -213,6 +256,7 @@ impl Adapter {
                         "web_search=\"disabled\"",
                     ]);
                 }
+                Kind::Gemini | Kind::OpenCode => {}
             }
             without_api_keys(&mut cmd);
         }
@@ -241,13 +285,48 @@ impl Adapter {
 
     async fn execute(&self, turn: &Turn, delegated: bool) -> Result<Outcome> {
         const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
-        let schema_file = turn
-            .cwd
-            .join(format!(".sundancer-schema-{}.json", std::process::id()));
-        std::fs::write(&schema_file, turn.schema.to_string())?;
-        let result = async {
+        if let Some(model) = &self.model {
+            model::validate(&self.name, model)?;
+        }
+        let text_only = matches!(self.kind, Kind::Gemini | Kind::OpenCode);
+        anyhow::ensure!(
+            !text_only || turn.resume.is_none(),
+            "this adapter cannot resume a session"
+        );
+        let input = if text_only {
+            format!(
+                "{ROLE}\nReturn a single JSON object with no commentary or fences matching this schema:\n{}\n{}",
+                turn.schema, turn.prompt
+            )
+        } else {
+            turn.prompt.clone()
+        };
+        let gemini = self.kind == Kind::Gemini;
+        let config = tempfile::Builder::new()
+            .prefix(".sundancer-")
+            .suffix(if gemini { ".toml" } else { ".json" })
+            .tempfile_in(&turn.cwd)?;
+        if gemini {
+            std::fs::write(
+                config.path(),
+                "[[rule]]\ntoolName = \"*\"\ndecision = \"deny\"\npriority = 999\n",
+            )?;
+        } else if self.kind == Kind::Codex {
+            std::fs::write(config.path(), turn.schema.to_string())?;
+        }
+        async {
             let mut preview = progress::Stream::current(&self.name, self.kind, turn);
-            let mut cmd = self.command(turn, &schema_file, delegated);
+            let mut cmd = self.command(turn, config.path(), delegated);
+            // Headless Gemini requires session trust. Grant it only to a new
+            // empty directory owned by this invocation. Workspace reads still
+            // pass through Sundancer's bounded, host-side read protocol.
+            let isolated = text_only.then(tempfile::tempdir).transpose()?;
+            if let Some(dir) = &isolated {
+                cmd.current_dir(dir.path());
+                if gemini {
+                    cmd.arg("--skip-trust");
+                }
+            }
             if preview
                 .as_ref()
                 .is_some_and(progress::Stream::partial_messages)
@@ -260,10 +339,10 @@ impl Adapter {
             let mut stdin = child.stdin.take().expect("stdin");
             let mut stdout = child.stdout.take().expect("stdout").take(OUTPUT_LIMIT + 1);
             let mut output = Vec::new();
-            timeout(turn.timeout, async {
+            let (_, status) = timeout(turn.timeout, async {
                 // A CLI may block before consuming stdin or fill stdout first.
                 tokio::try_join!(
-                    async move { stdin.write_all(turn.prompt.as_bytes()).await },
+                    async move { stdin.write_all(input.as_bytes()).await },
                     async {
                         let mut start = 0;
                         loop {
@@ -289,8 +368,7 @@ impl Adapter {
                                 break;
                             }
                         }
-                        child.wait().await?;
-                        Ok(())
+                        child.wait().await
                     }
                 )
             })
@@ -301,11 +379,10 @@ impl Adapter {
             Ok(match self.kind {
                 Kind::Claude => parse_claude(&self.name, &self.pool, &text, now),
                 Kind::Codex => parse_codex(&self.name, &self.pool, &text, now),
+                Kind::Gemini | Kind::OpenCode => events::parse(self, &text, status.success()),
             })
         }
-        .await;
-        let _ = std::fs::remove_file(&schema_file);
-        result
+        .await
     }
 }
 
@@ -320,6 +397,17 @@ pub fn without_api_keys(cmd: &mut Command) -> &mut Command {
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "OPENCODE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GROQ_API_KEY",
+        "XAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "MISTRAL_API_KEY",
+        "AZURE_OPENAI_API_KEY",
     ] {
         cmd.env_remove(variable);
     }
@@ -339,6 +427,7 @@ fn parse_usage(u: &Value, kind: Kind) -> Option<Usage> {
     let output = u["output_tokens"].as_u64()?;
     let optional = |key: &str| u.get(key).map_or(Some(0), Value::as_u64);
     let usage = match kind {
+        Kind::Gemini | Kind::OpenCode => return None,
         Kind::Claude => Usage {
             input,
             output,
